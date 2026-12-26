@@ -20,6 +20,7 @@ type StoredRoom = Omit<Room, 'seats'> & { seats: Omit<Seat, 'connected'>[] };
 const ROOM_TTL = 30 * 24 * 60 * 60 * 1000; // pausade partier ligger kvar i 30 dagar
 const CREATE_ATTEMPTS = 5;
 const MAX_SOCKETS = 12; // anslutningar med plats: fyra spelare med några flikar var
+const MAX_PER_SEAT = 3; // anslutningar per plats (flikar eller återanslutningar)
 const MAX_UNJOINED = 4; // anslutningar som ännu inte skickat join
 const JOIN_DEADLINE = 5000; // så länge får en ny anslutning på sig att skicka join
 const HARD_CAP = MAX_SOCKETS + 2 * MAX_UNJOINED; // tak för alla socketar, även de som håller på att stängas
@@ -96,18 +97,25 @@ export class GameRoom extends DurableObject<Env> {
     // och en nyss ansluten spelare rörs inte.
     const all = this.ctx.getWebSockets();
     const open = all.filter(ws => ws.readyState === WebSocket.OPEN);
-    const unjoined = open.filter(ws => !tokenOf(ws));
+    const pending = open.filter(ws => !tokenOf(ws));
     const now = Date.now();
-    for (const ws of unjoined) if (now - acceptedAt(ws) > JOIN_DEADLINE) ws.close(CLOSE_RETRY, 'joinTimeout');
-    const waiting = unjoined.filter(ws => now - acceptedAt(ws) <= JOIN_DEADLINE).length;
-    // Den som visar en plats token vid anslutningen släpps förbi köerna för okända, så att de inte kan stänga ute spelarna.
+    for (const ws of pending) if (now - acceptedAt(ws) > JOIN_DEADLINE) ws.close(CLOSE_RETRY, 'joinTimeout');
+    const unknown = pending.filter(ws => now - acceptedAt(ws) <= JOIN_DEADLINE && !claimOf(ws)).length;
+    // Den som visar en plats token vid anslutningen släpps förbi kön för okända, så att de inte kan stänga ute spelarna.
     const protocol = request.headers.get('Sec-WebSocket-Protocol')?.split(',').map(p => p.trim()).find(p => p.startsWith(SEAT_PROTOCOL));
-    const seated = protocol !== undefined && seatOf(room, protocol.slice(SEAT_PROTOCOL.length)) >= 0;
-    if (open.length - unjoined.length >= MAX_SOCKETS || all.length >= HARD_CAP + MAX_SOCKETS) return jsonError(429, 'roomFull');
-    if (!seated && (waiting >= MAX_UNJOINED || all.length >= HARD_CAP)) return jsonError(429, 'roomFull');
+    const offered = protocol?.slice(SEAT_PROTOCOL.length);
+    const claim = offered !== undefined && seatOf(room, offered) >= 0 ? offered : undefined;
+    if (all.length >= HARD_CAP + MAX_SOCKETS) return jsonError(429, 'roomFull');
+    if (claim) {
+      // Varje plats får bara några anslutningar; den äldsta får ge plats åt den nya.
+      const mine = open.filter(ws => tokenOf(ws) === claim || claimOf(ws) === claim);
+      if (mine.length >= MAX_PER_SEAT) mine[0].close(CLOSE_RETRY, 'tooManyForSeat');
+    } else if (unknown >= MAX_UNJOINED || open.length - pending.length >= MAX_SOCKETS || all.length >= HARD_CAP) {
+      return jsonError(429, 'roomFull');
+    }
     const { 0: client, 1: server } = new WebSocketPair();
     this.ctx.acceptWebSocket(server);
-    server.serializeAttachment(now);
+    server.serializeAttachment({ at: now, claim } satisfies Pending);
     // Ett erbjudet underprotokoll måste bekräftas, annars avbryter webbläsaren anslutningen.
     return new Response(null, { status: 101, webSocket: client, headers: protocol ? { 'Sec-WebSocket-Protocol': protocol } : undefined });
   }
@@ -118,18 +126,20 @@ export class GameRoom extends DurableObject<Env> {
     let room = await this.load();
     if (!room) return ws.close(CLOSE_REJECTED, 'roomNotFound');
 
+    const token = tokenOf(ws);
+    let seat = token ? seatOf(room, token) : -1;
+
     // En ny plats kräver Turnstile; den som återkommer till sin plats har redan visat det.
-    if (msg.type === 'join' && !tokenOf(ws) && (msg.token === undefined || seatOf(room, msg.token) < 0)) {
+    // Avgörs av om anslutningen har en giltig plats just nu: en token vars plats tagits bort räknas inte.
+    if (msg.type === 'join' && seat < 0 && (msg.token === undefined || seatOf(room, msg.token) < 0)) {
       if (!(await isHuman(this.env, msg.turnstile))) {
         send(ws, { type: 'error', code: 'botCheck' });
         return ws.close(CLOSE_REJECTED, 'botCheck');
       }
       room = await this.load(); // andra meddelanden kan ha hunnit ändra rummet under kontrollen
       if (!room) return ws.close(CLOSE_REJECTED, 'roomNotFound');
+      seat = token ? seatOf(room, token) : -1;
     }
-
-    const token = tokenOf(ws);
-    const seat = token ? seatOf(room, token) : -1;
 
     if (msg.type === 'join') {
       if (seat >= 0) return send(ws, { type: 'error', code: 'alreadyJoined' });
@@ -139,6 +149,8 @@ export class GameRoom extends DurableObject<Env> {
         return ws.close(CLOSE_REJECTED, result.error);
       }
       ws.serializeAttachment(result.token);
+      const others = this.sockets(result.token).filter(other => other !== ws);
+      if (others.length >= MAX_PER_SEAT) others[0].close(CLOSE_RETRY, 'tooManyForSeat');
       return this.commit(room, result);
     }
 
@@ -205,7 +217,11 @@ export class GameRoom extends DurableObject<Env> {
 }
 
 /** Bilagan är spelarens token när platsen är tagen, annars tiden då anslutningen togs emot (null efter leave). */
-const attachment = (ws: WebSocket) => ws.deserializeAttachment() as string | number | null;
+/** En anslutning som ännu inte skickat join: när den togs emot och vilken plats den säger sig ha. */
+interface Pending { at: number; claim?: string }
+const attachment = (ws: WebSocket) => ws.deserializeAttachment() as string | Pending | null;
 const tokenOf = (ws: WebSocket) => { const a = attachment(ws); return typeof a === 'string' ? a : null; };
-const acceptedAt = (ws: WebSocket) => { const a = attachment(ws); return typeof a === 'number' ? a : 0; };
+const pendingOf = (ws: WebSocket) => { const a = attachment(ws); return a !== null && typeof a === 'object' ? a : undefined; };
+const acceptedAt = (ws: WebSocket) => pendingOf(ws)?.at ?? 0;
+const claimOf = (ws: WebSocket) => pendingOf(ws)?.claim;
 const send = (ws: WebSocket, msg: ServerMessage) => ws.send(JSON.stringify(msg));
