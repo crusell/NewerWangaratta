@@ -109,7 +109,7 @@ export class GameRoom extends DurableObject<Env> {
     if (claim) {
       // Varje plats får bara några anslutningar; den äldsta får ge plats åt den nya.
       // Stängande anslutningar räknas med i det hårda taket, så att en plats inte kan äta upp rummets utrymme.
-      const held = (ws: WebSocket) => tokenOf(ws) === claim || claimOf(ws) === claim;
+      const held = (ws: WebSocket) => tokenOf(ws) === claim || claimOf(ws) === claim || pendingOf(ws)?.left === claim;
       if (all.filter(held).length >= 2 * MAX_PER_SEAT) return jsonError(429, 'roomFull');
       const mine = open.filter(held);
       if (mine.length >= MAX_PER_SEAT) mine[0].close(CLOSE_RETRY, 'tooManyForSeat');
@@ -162,7 +162,8 @@ export class GameRoom extends DurableObject<Env> {
 
     if (seat < 0) return send(ws, { type: 'error', code: 'notJoined' });
     if (msg.type === 'leave') {
-      ws.serializeAttachment(null);
+      // Platsen står kvar på anslutningen tills den är stängd, så att den räknas mot platsens tak.
+      ws.serializeAttachment({ at: 0, left: token ?? undefined } satisfies Pending);
       ws.close(1000);
     }
     const [entropy] = crypto.getRandomValues(new Int32Array(1));
@@ -224,7 +225,7 @@ export class GameRoom extends DurableObject<Env> {
 
 /** Bilagan är spelarens token när platsen är tagen, annars tiden då anslutningen togs emot (null efter leave). */
 /** En anslutning som ännu inte skickat join: när den togs emot och vilken plats den säger sig ha. */
-interface Pending { at: number; claim?: string }
+interface Pending { at: number; claim?: string; left?: string }
 const attachment = (ws: WebSocket) => ws.deserializeAttachment() as string | Pending | null;
 const tokenOf = (ws: WebSocket) => { const a = attachment(ws); return typeof a === 'string' ? a : null; };
 const pendingOf = (ws: WebSocket) => { const a = attachment(ws); return a !== null && typeof a === 'object' ? a : undefined; };
