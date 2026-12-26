@@ -13,6 +13,8 @@ const ROOM_TTL = 30 * 24 * 60 * 60 * 1000; // pausade partier ligger kvar i 30 d
 const CREATE_ATTEMPTS = 5;
 const MAX_SOCKETS = 12; // anslutningar med plats: fyra spelare med några flikar var
 const MAX_UNJOINED = 4; // anslutningar som ännu inte skickat join
+const JOIN_DEADLINE = 5000; // så länge får en ny anslutning på sig att skicka join
+const HARD_CAP = MAX_SOCKETS + 2 * MAX_UNJOINED; // tak för alla socketar, även de som håller på att stängas
 const CLOSE_RETRY = 1013; // "försök igen senare": klienten återansluter
 
 const jsonError = (status: number, error: string) => Response.json({ error }, { status });
@@ -56,13 +58,18 @@ export class GameRoom extends DurableObject<Env> {
   async fetch(request: Request): Promise<Response> {
     if (!(await this.load())) return jsonError(404, 'roomNotFound');
     if (request.headers.get('Upgrade')?.toLowerCase() !== 'websocket') return jsonError(426, 'upgradeRequired');
-    // Anslutningar utan plats får inte tränga undan spelarna: blir de för många stängs de, och bara de med plats räknas mot taket.
+    // Anslutningar utan plats får inte tränga undan spelarna: de som inte skickat join i tid stängs,
+    // och en nyss ansluten spelare rörs inte.
     const all = this.ctx.getWebSockets();
-    const unjoined = all.filter(ws => !tokenOf(ws));
-    if (unjoined.length >= MAX_UNJOINED) for (const ws of unjoined) ws.close(CLOSE_RETRY, 'tooManyUnjoined');
-    if (all.length - unjoined.length >= MAX_SOCKETS) return jsonError(429, 'roomFull');
+    const open = all.filter(ws => ws.readyState === WebSocket.OPEN);
+    const unjoined = open.filter(ws => !tokenOf(ws));
+    const now = Date.now();
+    for (const ws of unjoined) if (now - acceptedAt(ws) > JOIN_DEADLINE) ws.close(CLOSE_RETRY, 'joinTimeout');
+    const waiting = unjoined.filter(ws => now - acceptedAt(ws) <= JOIN_DEADLINE).length;
+    if (waiting >= MAX_UNJOINED || open.length - unjoined.length >= MAX_SOCKETS || all.length >= HARD_CAP) return jsonError(429, 'roomFull');
     const { 0: client, 1: server } = new WebSocketPair();
     this.ctx.acceptWebSocket(server);
+    server.serializeAttachment(now);
     return new Response(null, { status: 101, webSocket: client });
   }
 
@@ -148,5 +155,8 @@ export class GameRoom extends DurableObject<Env> {
   }
 }
 
-const tokenOf = (ws: WebSocket) => ws.deserializeAttachment() as string | null;
+/** Bilagan är spelarens token när platsen är tagen, annars tiden då anslutningen togs emot (null efter leave). */
+const attachment = (ws: WebSocket) => ws.deserializeAttachment() as string | number | null;
+const tokenOf = (ws: WebSocket) => { const a = attachment(ws); return typeof a === 'string' ? a : null; };
+const acceptedAt = (ws: WebSocket) => { const a = attachment(ws); return typeof a === 'number' ? a : 0; };
 const send = (ws: WebSocket, msg: ServerMessage) => ws.send(JSON.stringify(msg));
