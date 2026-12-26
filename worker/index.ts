@@ -1,10 +1,18 @@
 import { DurableObject } from 'cloudflare:workers';
-import { CLOSE_REJECTED, CODE_ALPHABET, CODE_LENGTH, CODE_PATTERN, MAX_SCENARIO, parseClientMessage } from '../src/net/protocol';
+import { CLOSE_REJECTED, CODE_ALPHABET, CODE_LENGTH, CODE_PATTERN, MAX_SCENARIO, MAX_TURNSTILE, SEAT_PROTOCOL, TURNSTILE_ACTION, parseClientMessage } from '../src/net/protocol';
 import type { ServerMessage } from '../src/net/protocol';
 import { createRoom, disconnect, handle, join, seatOf } from '../src/net/room';
 import type { Room, RoomResult, Seat } from '../src/net/room';
 
-interface Env { ROOMS: DurableObjectNamespace<GameRoom>; CREATE_LIMIT: RateLimit; JOIN_LIMIT: RateLimit }
+interface Env {
+  ROOMS: DurableObjectNamespace<GameRoom>;
+  CREATE_LIMIT: RateLimit;
+  JOIN_LIMIT: RateLimit;
+  /** Hemlighet för Turnstile (wrangler secret; .dev.vars lokalt). */
+  TURNSTILE_SECRET?: string;
+  /** Kommaseparerade värdnamn som Turnstile-bevis får komma från. */
+  TURNSTILE_HOSTNAMES?: string;
+}
 
 /** `connected` sparas inte: det avgörs av vilka socketar som lever. */
 type StoredRoom = Omit<Room, 'seats'> & { seats: Omit<Seat, 'connected'>[] };
@@ -19,17 +27,42 @@ const CLOSE_RETRY = 1013; // "försök igen senare": klienten återansluter
 
 const jsonError = (status: number, error: string) => Response.json({ error }, { status });
 
+interface Siteverify { success: boolean; hostname?: string; action?: string; metadata?: { result_with_testing_key?: boolean } }
+
+/**
+ * Kontrollerar ett Turnstile-bevis hos Cloudflare. Allt som inte är ett tydligt godkännande räknas som underkänt.
+ * Testnyckeln (bara lokalt) anger ingen åtgärd; Cloudflare markerar själv de svaren.
+ */
+async function isHuman(env: Env, token: unknown, ip?: string): Promise<boolean> {
+  const hostnames = (env.TURNSTILE_HOSTNAMES ?? '').split(',').map(h => h.trim()).filter(Boolean);
+  if (typeof token !== 'string' || !token || token.length > MAX_TURNSTILE || !env.TURNSTILE_SECRET || !hostnames.length) return false;
+  try {
+    const body = new URLSearchParams({ secret: env.TURNSTILE_SECRET, response: token });
+    if (ip) body.set('remoteip', ip);
+    const res = await fetch('https://challenges.cloudflare.com/turnstile/v0/siteverify', { method: 'POST', body, signal: AbortSignal.timeout(10_000) });
+    if (!res.ok) return false;
+    const result = await res.json<Siteverify>();
+    return result.success === true && hostnames.includes(result.hostname ?? '')
+      && (result.action === TURNSTILE_ACTION || result.metadata?.result_with_testing_key === true);
+  } catch {
+    return false;
+  }
+}
+
 const randomCode = () =>
   [...crypto.getRandomValues(new Uint8Array(CODE_LENGTH))].map(b => CODE_ALPHABET[b % CODE_ALPHABET.length]).join('');
 
 export default {
   async fetch(request, env) {
     const { pathname } = new URL(request.url);
-    const ip = request.headers.get('CF-Connecting-IP') ?? 'unknown';
+    const ip = request.headers.get('CF-Connecting-IP') ?? undefined;
+    const limitKey = ip ?? 'unknown';
 
     if (pathname === '/api/rooms') {
       if (request.method !== 'POST') return jsonError(405, 'methodNotAllowed');
-        if (!(await env.CREATE_LIMIT.limit({ key: ip })).success) return jsonError(429, 'createFailed');
+        if (!(await env.CREATE_LIMIT.limit({ key: limitKey })).success) return jsonError(429, 'createFailed');
+      const body = await request.json<{ turnstile?: unknown }>().catch(() => null);
+      if (!(await isHuman(env, body?.turnstile, ip))) return jsonError(403, 'botCheck');
       for (let i = 0; i < CREATE_ATTEMPTS; i++) {
         const code = randomCode();
         if (await env.ROOMS.getByName(code).create(code)) return Response.json({ code }, { status: 201 });
@@ -41,7 +74,7 @@ export default {
     if (!code) return jsonError(404, 'notFound');
     if (!CODE_PATTERN.test(code)) return jsonError(404, 'roomNotFound');
     // Bromsar gissning av rumskoder och anslutningsstormar.
-    if (!(await env.JOIN_LIMIT.limit({ key: ip })).success) return jsonError(429, 'roomFull');
+    if (!(await env.JOIN_LIMIT.limit({ key: limitKey })).success) return jsonError(429, 'roomFull');
     return env.ROOMS.getByName(code).fetch(request);
   },
 } satisfies ExportedHandler<Env>;
@@ -56,7 +89,8 @@ export class GameRoom extends DurableObject<Env> {
   }
 
   async fetch(request: Request): Promise<Response> {
-    if (!(await this.load())) return jsonError(404, 'roomNotFound');
+    const room = await this.load();
+    if (!room) return jsonError(404, 'roomNotFound');
     if (request.headers.get('Upgrade')?.toLowerCase() !== 'websocket') return jsonError(426, 'upgradeRequired');
     // Anslutningar utan plats får inte tränga undan spelarna: de som inte skickat join i tid stängs,
     // och en nyss ansluten spelare rörs inte.
@@ -66,18 +100,33 @@ export class GameRoom extends DurableObject<Env> {
     const now = Date.now();
     for (const ws of unjoined) if (now - acceptedAt(ws) > JOIN_DEADLINE) ws.close(CLOSE_RETRY, 'joinTimeout');
     const waiting = unjoined.filter(ws => now - acceptedAt(ws) <= JOIN_DEADLINE).length;
-    if (waiting >= MAX_UNJOINED || open.length - unjoined.length >= MAX_SOCKETS || all.length >= HARD_CAP) return jsonError(429, 'roomFull');
+    // Den som visar en plats token vid anslutningen släpps förbi köerna för okända, så att de inte kan stänga ute spelarna.
+    const protocol = request.headers.get('Sec-WebSocket-Protocol')?.split(',').map(p => p.trim()).find(p => p.startsWith(SEAT_PROTOCOL));
+    const seated = protocol !== undefined && seatOf(room, protocol.slice(SEAT_PROTOCOL.length)) >= 0;
+    if (open.length - unjoined.length >= MAX_SOCKETS || all.length >= HARD_CAP + MAX_SOCKETS) return jsonError(429, 'roomFull');
+    if (!seated && (waiting >= MAX_UNJOINED || all.length >= HARD_CAP)) return jsonError(429, 'roomFull');
     const { 0: client, 1: server } = new WebSocketPair();
     this.ctx.acceptWebSocket(server);
     server.serializeAttachment(now);
-    return new Response(null, { status: 101, webSocket: client });
+    // Ett erbjudet underprotokoll måste bekräftas, annars avbryter webbläsaren anslutningen.
+    return new Response(null, { status: 101, webSocket: client, headers: protocol ? { 'Sec-WebSocket-Protocol': protocol } : undefined });
   }
 
   async webSocketMessage(ws: WebSocket, raw: string | ArrayBuffer) {
     const msg = parseClientMessage(raw);
     if (!msg) return send(ws, { type: 'error', code: 'invalidMessage' });
-    const room = await this.load();
+    let room = await this.load();
     if (!room) return ws.close(CLOSE_REJECTED, 'roomNotFound');
+
+    // En ny plats kräver Turnstile; den som återkommer till sin plats har redan visat det.
+    if (msg.type === 'join' && !tokenOf(ws) && (msg.token === undefined || seatOf(room, msg.token) < 0)) {
+      if (!(await isHuman(this.env, msg.turnstile))) {
+        send(ws, { type: 'error', code: 'botCheck' });
+        return ws.close(CLOSE_REJECTED, 'botCheck');
+      }
+      room = await this.load(); // andra meddelanden kan ha hunnit ändra rummet under kontrollen
+      if (!room) return ws.close(CLOSE_REJECTED, 'roomNotFound');
+    }
 
     const token = tokenOf(ws);
     const seat = token ? seatOf(room, token) : -1;

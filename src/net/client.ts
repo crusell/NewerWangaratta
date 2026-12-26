@@ -1,6 +1,6 @@
 // Webbläsarklient för onlinespel. Inget UI.
 import type { Action, GameEvent, GameState } from '../game/types';
-import { CLOSE_REJECTED } from './protocol';
+import { CLOSE_REJECTED, SEAT_PROTOCOL } from './protocol';
 import type { ClientMessage, ErrorCode, Goal, ServerMessage } from './protocol';
 
 export type ConnectionStatus = 'connecting' | 'connected' | 'reconnecting' | 'closed';
@@ -36,13 +36,14 @@ export const tokenKey = (code: string) => `sju-hav:token:${code}`;
 const MAX_DELAY = 10_000;
 
 /** Skapar ett rum och returnerar koden. Kastar Error med en ErrorCode som message. */
-export async function createRoom(): Promise<string> {
-  const res = await fetch('/api/rooms', { method: 'POST' });
-  if (!res.ok) throw new Error('createFailed' satisfies ErrorCode);
+export async function createRoom(turnstile: string): Promise<string> {
+  const res = await fetch('/api/rooms', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ turnstile }) });
+  if (!res.ok) throw new Error((res.status === 403 ? 'botCheck' : 'createFailed') satisfies ErrorCode);
   return (await res.json()).code;
 }
 
-export function connectRoom(roomCode: string, name: string, handlers: RoomHandlers): RoomConnection {
+/** `turnstile` är ett oanvänt Turnstile-bevis; det behövs bara när en ny plats tas. */
+export function connectRoom(roomCode: string, name: string, handlers: RoomHandlers, turnstile?: string): RoomConnection {
   const code = roomCode.trim().toUpperCase();
   const path = `/api/rooms/${encodeURIComponent(code)}/ws`;
   let ws: WebSocket;
@@ -78,12 +79,13 @@ export function connectRoom(roomCode: string, name: string, handlers: RoomHandle
 
   const open = () => {
     let opened = false;
-    ws = new WebSocket(`${location.origin.replace(/^http/, 'ws')}${path}`);
+    let token: string | undefined;
+    try { token = localStorage.getItem(tokenKey(code)) ?? undefined; } catch { /* blockerad lagring */ }
+    ws = new WebSocket(`${location.origin.replace(/^http/, 'ws')}${path}`, token ? [SEAT_PROTOCOL + token] : []);
     ws.onopen = () => {
       opened = true;
-      let token: string | undefined;
-      try { token = localStorage.getItem(tokenKey(code)) ?? undefined; } catch { /* blockerad lagring */ }
-      send({ type: 'join', name, token });
+      send({ type: 'join', name, token, turnstile });
+      turnstile = undefined; // gäller en gång; därefter finns platsens token
     };
     ws.onmessage = e => { if (!closed) receive(JSON.parse(e.data)); };
     ws.onclose = async e => {

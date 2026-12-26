@@ -179,6 +179,12 @@ describe('spel', () => {
 });
 
 describe('parseClientMessage', () => {
+  it('tar med Turnstile-beviset vid join och släpper för långa', () => {
+    const join = (turnstile: string) => parseClientMessage(JSON.stringify({ type: 'join', name: 'Ada', turnstile }));
+    expect(join('bevis')).toEqual({ type: 'join', name: 'Ada', turnstile: 'bevis' });
+    expect(join('x'.repeat(2049))).toEqual({ type: 'join', name: 'Ada' });
+  });
+
   const parse = (m: unknown) => parseClientMessage(JSON.stringify(m));
 
   it('släpper bara igenom kända meddelanden och fält', () => {
@@ -195,7 +201,7 @@ describe('parseClientMessage', () => {
       { type: 'action', action: { type: 'upgrade', kind: ['motor'] } },
       { type: 'action', action: { type: 'buy', good: 'guld', qty: 1 } },
       { type: 'action', action: { type: 'sell', good: 'olja', qty: '1' } },
-      { type: 'join', name: 'x'.repeat(2000) },
+      { type: 'join', name: 'x'.repeat(5000) },
     ];
     for (const m of bad) expect(parse(m)).toBeNull();
     expect(parseClientMessage('{')).toBeNull();

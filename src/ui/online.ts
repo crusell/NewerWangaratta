@@ -1,11 +1,12 @@
 import type { GameState } from '../game/types';
-import { onLangChange, t } from '../i18n';
+import { lang, onLangChange, t } from '../i18n';
 import { billions, dateTime } from '../i18n/format';
 import { connectRoom, createRoom, type RoomConnection } from '../net/client';
 import { CODE_ALPHABET, CODE_LENGTH, CODE_PATTERN, MAX_NAME, MAX_SCENARIO, type Goal, type LobbySeat, type ServerMessage } from '../net/protocol';
 import { MAX_SEATS } from '../net/room';
 import { addToLog, type LogEntry } from './log';
 import { NetSession } from './net-session';
+import { humanCheck } from './turnstile';
 import { previewShip } from './ship';
 import { confirmModal } from './modals';
 import { goalChoices, keepDigits, resumeRow, scenarioField, startFrame } from './start';
@@ -55,6 +56,7 @@ export function onlineScreen(root: HTMLElement, { code: linkCode, onGame, onExit
     panel.innerHTML = `${mine}<form class="join" novalidate><h2>${t('start.online')}</h2>
       <label>${t('room.name')}<input name="name" maxlength="${MAX_NAME}" value="${esc(name)}" autocomplete="nickname" /></label>
       <label>${t('room.code')}<input name="code" class="code-input" value="${esc(code)}" placeholder="ABCDE" autocomplete="off" autocapitalize="characters" spellcheck="false" /></label>
+      <div class="human-check"></div>
       <p class="form-error" role="alert">${esc(error)}</p>
       <div class="start-actions"><button class="btn big ${invited ? 'primary' : ''}" data-join>${t('room.join')}</button><button type="button" class="btn big ${invited ? '' : 'primary'}" data-create>${t('room.create')}</button></div>
       <button type="button" class="btn quiet" data-back>${t('back')}</button></form>`;
@@ -62,15 +64,33 @@ export function onlineScreen(root: HTMLElement, { code: linkCode, onGame, onExit
     const nameEl = form.querySelector<HTMLInputElement>('[name=name]')!, codeEl = form.querySelector<HTMLInputElement>('[name=code]')!;
     const errorEl = form.querySelector('.form-error')!, createEl = form.querySelector<HTMLButtonElement>('[data-create]')!;
     if (!nameEl.value) nameEl.focus();
+    const joinEl = form.querySelector<HTMLButtonElement>('[data-join]')!;
+    const check = humanCheck(form.querySelector<HTMLElement>('.human-check')!, lang);
+    /** Hämtar ett bevis från Turnstile; knapparna är låsta under tiden. null om kontrollen inte gick. */
+    const proof = async () => {
+      joinEl.disabled = createEl.disabled = true;
+      errorEl.textContent = t('room.checking');
+      try {
+        const token = await check.token();
+        if (form.isConnected) errorEl.textContent = '';
+        return token;
+      } catch {
+        joinEl.disabled = createEl.disabled = false;
+        fail(t('error.botCheck'));
+        return null;
+      }
+    };
+    const go = (code: string, name: string, turnstile: string) => { check.remove(); connect(code, name, turnstile); };
     panel.querySelector('.my-rooms')?.addEventListener('click', async e => {
       const d = (e.target as Element).closest('button')?.dataset;
-      if (d?.resume) connect(d.resume, findRoom(d.resume)!.name);
+      if (d?.resume) { check.remove(); connect(d.resume, findRoom(d.resume)!.name); }
       else if (d?.forget && (await confirmModal(t('rooms.forgetTitle', { code: d.forget }), t('rooms.forgetText'), t('rooms.forget')))) {
         forgetRoom(d.forget);
+        check.remove();
         joinStep(codeEl.value === d.forget ? '' : codeEl.value, '', nameEl.value);
       }
     });
-    onLangChange(() => joinStep(codeEl.value, '', nameEl.value));
+    onLangChange(() => { check.remove(); joinStep(codeEl.value, '', nameEl.value); });
 
     const fail = (text: string, el?: HTMLElement) => { errorEl.textContent = text; el?.focus(); };
     const readName = () => {
@@ -80,29 +100,33 @@ export function onlineScreen(root: HTMLElement, { code: linkCode, onGame, onExit
       return value;
     };
     codeEl.addEventListener('input', () => { codeEl.value = cleanCode(codeEl.value); });
-    form.addEventListener('submit', e => {
+    form.addEventListener('submit', async e => {
       e.preventDefault();
       const value = readName();
       if (!value) return;
-      if (CODE_PATTERN.test(codeEl.value)) connect(codeEl.value, value);
-      else fail(t('room.badCode'), codeEl);
+      if (!CODE_PATTERN.test(codeEl.value)) return fail(t('room.badCode'), codeEl);
+      const code = codeEl.value, token = await proof();
+      if (token && form.isConnected) go(code, value, token);
     });
     createEl.addEventListener('click', async () => {
       const value = readName();
       if (!value) return;
-      createEl.disabled = true;
+      // Ett bevis för att skapa rummet och ett för att ta platsen: varje bevis gäller en gång.
+      const first = await proof();
+      if (!first) return;
       try {
-        const created = await createRoom();
-        if (form.isConnected) connect(created, value);
-      } catch {
-        createEl.disabled = false;
-        fail(t('error.createFailed'));
+        const created = await createRoom(first);
+        const second = await proof();
+        if (second && form.isConnected) go(created, value, second);
+      } catch (e) {
+        joinEl.disabled = createEl.disabled = false;
+        fail(t((e as Error).message === 'botCheck' ? 'error.botCheck' : 'error.createFailed'));
       }
     });
-    form.querySelector('[data-back]')!.addEventListener('click', () => { setUrl(null); onExit(); });
+    form.querySelector('[data-back]')!.addEventListener('click', () => { check.remove(); setUrl(null); onExit(); });
   }
 
-  function connect(code: string, name: string) {
+  function connect(code: string, name: string, turnstile?: string) {
     let conn: RoomConnection;
     let lobby: Lobby | null = null; // satt när lobbyn visats; då är spelet nytt när det startar
     let lastError = '';
@@ -175,7 +199,7 @@ export function onlineScreen(root: HTMLElement, { code: linkCode, onGame, onExit
         } else if (lobby) renderLobby();
         else if (status === 'reconnecting') panel.querySelector('[data-wait]')!.textContent = waitText();
       },
-    });
+    }, turnstile);
 
     async function copy(text: string, done: string) {
       try {
