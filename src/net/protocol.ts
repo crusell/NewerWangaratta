@@ -12,7 +12,12 @@ export const CODE_ALPHABET = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789'; // utan 0/O/1/I/
 export const CODE_LENGTH = 5;
 export const CODE_PATTERN = new RegExp(`^[${CODE_ALPHABET}]{${CODE_LENGTH}}$`);
 export const MAX_NAME = 20;
-export const MAX_MESSAGE = 1024;
+export const MAX_MESSAGE = 4096;
+/** Turnstile: åtgärdsnamnet som klienten begär och servern kräver, och längsta tillåtna bevis. */
+export const TURNSTILE_ACTION = 'play';
+export const MAX_TURNSTILE = 2048;
+/** Platsens token skickas som underprotokoll vid anslutning, så att servern känner igen spelare med plats. */
+export const SEAT_PROTOCOL = 'seat.';
 /** Stängningskod: servern vill inte ha tillbaka klienten (rummet fullt, startat eller utgånget). */
 export const CLOSE_REJECTED = 4000;
 
@@ -21,10 +26,11 @@ export type ErrorCode =
   | 'roomNotFound' | 'roomFull' | 'alreadyStarted' | 'alreadyJoined' | 'notJoined' | 'invalidMessage'
   | 'notHost' | 'needTwoPlayers' | 'cannotKick' | 'noComputer'
   | 'notStarted' | 'notYourTurn' | 'illegalAction' | 'nothingToSkip'
+  | 'botCheck' // Turnstile-kontrollen saknas eller underkändes
   | 'offline' | 'createFailed'; // uppstår i klienten
 
 export type ClientMessage =
-  | { type: 'join'; name: string; token?: string }
+  | { type: 'join'; name: string; token?: string; turnstile?: string } // turnstile krävs för en ny plats
   | { type: 'setGoal'; goal: Goal }        // värd, i lobbyn
   | { type: 'setScenario'; seed: number | null } // värd, i lobbyn; null = slumpas vid start
   | { type: 'addAI' }                      // värd, i lobbyn
@@ -76,7 +82,10 @@ export function parseClientMessage(raw: unknown): ClientMessage | null {
       if (typeof m.name !== 'string') return null;
       const name = [...m.name.trim()].slice(0, MAX_NAME).join('').trim();
       if (!name) return null;
-      return typeof m.token === 'string' ? { type: 'join', name, token: m.token } : { type: 'join', name };
+      const join: Extract<ClientMessage, { type: 'join' }> = { type: 'join', name };
+      if (typeof m.token === 'string') join.token = m.token;
+      if (typeof m.turnstile === 'string' && m.turnstile.length <= MAX_TURNSTILE) join.turnstile = m.turnstile;
+      return join;
     }
     case 'setGoal':
       return GOALS.includes(m.goal) ? { type: 'setGoal', goal: m.goal } : null;

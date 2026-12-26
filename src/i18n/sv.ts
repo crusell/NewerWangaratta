@@ -189,6 +189,8 @@ export const sv = {
   'error.nothingToSkip': 'Det finns ingen tur att hoppa över.',
   'error.offline': 'Ingen kontakt med servern.',
   'error.createFailed': 'Kunde inte skapa rummet. Kontrollera nätet och försök igen.',
+  'error.botCheck': "Kontrollen att du är en människa gick inte igenom. Ladda om sidan och försök igen.",
+  'room.checking': "Kontrollerar …",
   'error.oldVersion': "Rummet skapades i en äldre version av spelet och går inte att öppna.",
 
   'rules.body': `<h2>Regler</h2>

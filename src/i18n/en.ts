@@ -190,6 +190,8 @@ export const en: Dict = {
   'error.nothingToSkip': 'There is no turn to skip.',
   'error.offline': 'No contact with the server.',
   'error.createFailed': 'Couldn’t create the room. Check your connection and try again.',
+  'error.botCheck': "The check that you’re human didn’t pass. Reload the page and try again.",
+  'room.checking': "Checking …",
   'error.oldVersion': "This room was created in an older version of the game and can't be opened.",
 
   'rules.body': `<h2>Rules</h2>

@@ -3,3 +3,5 @@ dist
 .wrangler
 primer.md
 .DS_Store
+.dev.vars
+.vite
