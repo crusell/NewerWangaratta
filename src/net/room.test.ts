@@ -54,7 +54,9 @@ describe('lobby', () => {
     const start = (seed: number | null, random: number) =>
       handle(run(withPlayers('A', 'B'), { type: 'setScenario', seed }), 0, { type: 'start' }, random).room.game;
     expect(send(withPlayers('A'), 0, { type: 'setScenario', seed: 7 }).out[0].msg).toMatchObject({ scenario: 7 });
-    expect(start(7, 1)).toEqual(start(7, 2));
+    // Samma scenario, men tärningen följer inte av scenarionumret.
+    expect(start(7, 1)!.scenario).toEqual(start(7, 2)!.scenario);
+    expect(start(7, 1)!.rng).not.toBe(start(7, 2)!.rng);
     expect(start(null, 1)).not.toEqual(start(null, 2));
   });
 
@@ -136,7 +138,16 @@ describe('spel', () => {
     expect(r.out.length).toBeGreaterThan(2);
     expect(types(r).every(t => t === 'result')).toBe(true);
     expect(r.room.game!.current).toBe(0);
-    expect(r.out.at(-1)!.msg).toMatchObject({ state: r.room.game });
+    expect(r.out.at(-1)!.msg).toMatchObject({ state: { ...r.room.game, rng: 0 } });
+  });
+
+  it('visar aldrig tärningens slumptillstånd för klienterna och sår om det inför varje drag', () => {
+    const room = started();
+    const sent = (r: RoomResult) => r.out.flatMap(o => ('state' in o.msg ? [o.msg.state.rng] : []));
+    expect(sent(handle(withPlayers('Ada', 'Bo'), 0, { type: 'start' }, 7, 1234))).toEqual([0]);
+    expect(sent(act(room, 0, { type: 'roll' }))).toEqual([0]);
+    const roll = (entropy: number) => handle(room, 0, { type: 'action', action: { type: 'roll' } }, 1, entropy).room.game!.rng;
+    expect(roll(1)).not.toBe(roll(2));
   });
 
   it('behåller platsen vid frånkoppling och återansluter med token', () => {

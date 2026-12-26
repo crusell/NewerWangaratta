@@ -85,7 +85,7 @@ export function join(
   if (existing >= 0) {
     const next = setConnected(room, existing, true);
     const out = [welcome(next, existing), lobby(next)];
-    if (next.game) out.push({ to: existing, msg: { type: 'sync', state: next.game } });
+    if (next.game) out.push({ to: existing, msg: { type: 'sync', state: shown(next.game) } });
     return { room: next, out, token: token! };
   }
   if (room.game) return { error: 'alreadyStarted' };
@@ -98,10 +98,13 @@ export function disconnect(room: Room, seat: number): RoomResult {
   return withLobby(setConnected(room, seat, false));
 }
 
+/** Det klienterna får se: tärningens slumptillstånd stannar på servern, annars kan kommande slag räknas ut. */
+const shown = (state: GameState): GameState => ({ ...state, rng: 0 });
+
 /** Utför en action och lägger resultatet i `out`. Kastar om draget är otillåtet. */
 function play(game: GameState, action: Action, out: Outgoing[]): GameState {
   const { state, events } = applyAction(game, action);
-  out.push({ to: 'all', msg: { type: 'result', state, events } });
+  out.push({ to: 'all', msg: { type: 'result', state: shown(state), events } });
   return state;
 }
 
@@ -116,8 +119,12 @@ function autoplay(game: GameState, out: Outgoing[], skipTurn = false): GameState
   return game;
 }
 
-/** Hanterar ett meddelande från en spelare som redan har en plats. `randomSeed` används om värden inte valt scenario. */
-export function handle(room: Room, seat: number, msg: Exclude<ClientMessage, { type: 'join' }>, randomSeed: number): RoomResult {
+/**
+ * Hanterar ett meddelande från en spelare som redan har en plats. `randomSeed` används om värden inte valt scenario.
+ * `entropy` är ett färskt hemligt slumptal per meddelande: tärningen sås om med det inför varje drag, så att den
+ * varken följer av det öppna scenarionumret eller kan räknas ut ur tidigare slag.
+ */
+export function handle(room: Room, seat: number, msg: Exclude<ClientMessage, { type: 'join' }>, randomSeed: number, entropy: number = randomSeed): RoomResult {
   const { game } = room;
   switch (msg.type) {
     case 'leave':
@@ -129,7 +136,7 @@ export function handle(room: Room, seat: number, msg: Exclude<ClientMessage, { t
       const out: Outgoing[] = [];
       let next: GameState;
       try {
-        next = play(game, msg.action, out);
+        next = play({ ...game, rng: entropy }, msg.action, out);
       } catch {
         return reply(room, seat, 'illegalAction');
       }
@@ -139,7 +146,7 @@ export function handle(room: Room, seat: number, msg: Exclude<ClientMessage, { t
     case 'skipAbsent': {
       if (!game || game.phase === 'over' || room.seats[game.current].connected) return reply(room, seat, 'nothingToSkip');
       const out: Outgoing[] = [];
-      return { room: { ...room, game: autoplay(game, out, true) }, out };
+      return { room: { ...room, game: autoplay({ ...game, rng: entropy }, out, true) }, out };
     }
   }
 
@@ -167,13 +174,13 @@ export function handle(room: Room, seat: number, msg: Exclude<ClientMessage, { t
       return removeSeat(room, msg.seat);
     case 'start': {
       if (room.seats.length < 2) return reply(room, seat, 'needTwoPlayers');
-      const state = createGame({
+      const state = { ...createGame({
         players: room.seats.map(s => ({ name: s.name, color: s.color, isAI: s.token === null })),
         goal: room.goal,
         seed: room.scenario ?? randomSeed,
-      });
+      }), rng: entropy };
       const started = { ...room, game: state };
-      const out: Outgoing[] = [lobby(started), { to: 'all', msg: { type: 'sync', state } }];
+      const out: Outgoing[] = [lobby(started), { to: 'all', msg: { type: 'sync', state: shown(state) } }];
       return { room: { ...started, game: autoplay(state, out) }, out };
     }
   }

@@ -4,14 +4,16 @@ import type { ServerMessage } from '../src/net/protocol';
 import { createRoom, disconnect, handle, join, seatOf } from '../src/net/room';
 import type { Room, RoomResult, Seat } from '../src/net/room';
 
-interface Env { ROOMS: DurableObjectNamespace<GameRoom>; CREATE_LIMIT: RateLimit }
+interface Env { ROOMS: DurableObjectNamespace<GameRoom>; CREATE_LIMIT: RateLimit; JOIN_LIMIT: RateLimit }
 
 /** `connected` sparas inte: det avgörs av vilka socketar som lever. */
 type StoredRoom = Omit<Room, 'seats'> & { seats: Omit<Seat, 'connected'>[] };
 
 const ROOM_TTL = 30 * 24 * 60 * 60 * 1000; // pausade partier ligger kvar i 30 dagar
 const CREATE_ATTEMPTS = 5;
-const MAX_SOCKETS = 12; // fyra spelare med några flikar var; resten avvisas
+const MAX_SOCKETS = 12; // anslutningar med plats: fyra spelare med några flikar var
+const MAX_UNJOINED = 4; // anslutningar som ännu inte skickat join
+const CLOSE_RETRY = 1013; // "försök igen senare": klienten återansluter
 
 const jsonError = (status: number, error: string) => Response.json({ error }, { status });
 
@@ -21,11 +23,11 @@ const randomCode = () =>
 export default {
   async fetch(request, env) {
     const { pathname } = new URL(request.url);
+    const ip = request.headers.get('CF-Connecting-IP') ?? 'unknown';
 
     if (pathname === '/api/rooms') {
       if (request.method !== 'POST') return jsonError(405, 'methodNotAllowed');
-      const ip = request.headers.get('CF-Connecting-IP') ?? 'unknown';
-      if (!(await env.CREATE_LIMIT.limit({ key: ip })).success) return jsonError(429, 'createFailed');
+        if (!(await env.CREATE_LIMIT.limit({ key: ip })).success) return jsonError(429, 'createFailed');
       for (let i = 0; i < CREATE_ATTEMPTS; i++) {
         const code = randomCode();
         if (await env.ROOMS.getByName(code).create(code)) return Response.json({ code }, { status: 201 });
@@ -36,6 +38,8 @@ export default {
     const code = pathname.match(/^\/api\/rooms\/([^/]+)\/ws$/)?.[1].toUpperCase();
     if (!code) return jsonError(404, 'notFound');
     if (!CODE_PATTERN.test(code)) return jsonError(404, 'roomNotFound');
+    // Bromsar gissning av rumskoder och anslutningsstormar.
+    if (!(await env.JOIN_LIMIT.limit({ key: ip })).success) return jsonError(429, 'roomFull');
     return env.ROOMS.getByName(code).fetch(request);
   },
 } satisfies ExportedHandler<Env>;
@@ -52,7 +56,11 @@ export class GameRoom extends DurableObject<Env> {
   async fetch(request: Request): Promise<Response> {
     if (!(await this.load())) return jsonError(404, 'roomNotFound');
     if (request.headers.get('Upgrade')?.toLowerCase() !== 'websocket') return jsonError(426, 'upgradeRequired');
-    if (this.ctx.getWebSockets().length >= MAX_SOCKETS) return jsonError(429, 'roomFull');
+    // Anslutningar utan plats får inte tränga undan spelarna: blir de för många stängs de, och bara de med plats räknas mot taket.
+    const all = this.ctx.getWebSockets();
+    const unjoined = all.filter(ws => !tokenOf(ws));
+    if (unjoined.length >= MAX_UNJOINED) for (const ws of unjoined) ws.close(CLOSE_RETRY, 'tooManyUnjoined');
+    if (all.length - unjoined.length >= MAX_SOCKETS) return jsonError(429, 'roomFull');
     const { 0: client, 1: server } = new WebSocketPair();
     this.ctx.acceptWebSocket(server);
     return new Response(null, { status: 101, webSocket: client });
@@ -83,7 +91,8 @@ export class GameRoom extends DurableObject<Env> {
       ws.serializeAttachment(null);
       ws.close(1000);
     }
-    await this.commit(room, handle(room, seat, msg, 1 + Math.floor(Math.random() * MAX_SCENARIO)));
+    const [entropy] = crypto.getRandomValues(new Int32Array(1));
+    await this.commit(room, handle(room, seat, msg, 1 + Math.floor(Math.random() * MAX_SCENARIO), entropy));
   }
 
   async webSocketClose(ws: WebSocket) {
