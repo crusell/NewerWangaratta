@@ -4,3 +4,4 @@ dist
 primer.md
 .DS_Store
 .dev.vars
+.vite
