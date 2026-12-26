@@ -108,7 +108,10 @@ export class GameRoom extends DurableObject<Env> {
     if (all.length >= HARD_CAP + MAX_SOCKETS) return jsonError(429, 'roomFull');
     if (claim) {
       // Varje plats får bara några anslutningar; den äldsta får ge plats åt den nya.
-      const mine = open.filter(ws => tokenOf(ws) === claim || claimOf(ws) === claim);
+      // Stängande anslutningar räknas med i det hårda taket, så att en plats inte kan äta upp rummets utrymme.
+      const held = (ws: WebSocket) => tokenOf(ws) === claim || claimOf(ws) === claim;
+      if (all.filter(held).length >= 2 * MAX_PER_SEAT) return jsonError(429, 'roomFull');
+      const mine = open.filter(held);
       if (mine.length >= MAX_PER_SEAT) mine[0].close(CLOSE_RETRY, 'tooManyForSeat');
     } else if (unknown >= MAX_UNJOINED || open.length - pending.length >= MAX_SOCKETS || all.length >= HARD_CAP) {
       return jsonError(429, 'roomFull');
@@ -126,7 +129,7 @@ export class GameRoom extends DurableObject<Env> {
     let room = await this.load();
     if (!room) return ws.close(CLOSE_REJECTED, 'roomNotFound');
 
-    const token = tokenOf(ws);
+    let token = tokenOf(ws);
     let seat = token ? seatOf(room, token) : -1;
 
     // En ny plats kräver Turnstile; den som återkommer till sin plats har redan visat det.
@@ -138,6 +141,9 @@ export class GameRoom extends DurableObject<Env> {
       }
       room = await this.load(); // andra meddelanden kan ha hunnit ändra rummet under kontrollen
       if (!room) return ws.close(CLOSE_REJECTED, 'roomNotFound');
+      // The socket may have joined, left or closed while the check was pending.
+      if (ws.readyState !== WebSocket.OPEN) return;
+      token = tokenOf(ws);
       seat = token ? seatOf(room, token) : -1;
     }
 
